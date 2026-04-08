@@ -1,0 +1,5 @@
+.env
+firebase-service-account.json
+hls/
+deploy/
+node_modules/
