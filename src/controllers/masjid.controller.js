@@ -57,15 +57,30 @@ const subscribeToMasjid = asyncHandler(async (req, res) => {
     return res.status(404).json({ message: "Masjid not found" });
   }
 
-  await User.updateOne(
-    { _id: req.user._id },
-    { $addToSet: { subscribedMasjids: masjid._id } },
-  );
+  const subscribedMasjids = (req.user.subscribedMasjids || []).map((id) => id.toString());
+  if (subscribedMasjids.includes(masjid._id.toString())) {
+    return res.status(200).json({
+      message: "Already subscribed",
+      topic: `masjid_${masjid._id.toString()}`,
+      masjidId: masjid._id,
+      subscribedMasjids: [masjid._id.toString()],
+    });
+  }
+
+  if (subscribedMasjids.length > 0) {
+    return res.status(409).json({
+      message: "You can subscribe to only one masjid at a time. Unsubscribe first.",
+      currentMasjidId: subscribedMasjids[0],
+    });
+  }
+
+  await User.updateOne({ _id: req.user._id }, { $set: { subscribedMasjids: [masjid._id] } });
 
   return res.status(200).json({
     message: "Subscribed successfully",
     topic: `masjid_${masjid._id.toString()}`,
     masjidId: masjid._id,
+    subscribedMasjids: [masjid._id.toString()],
   });
 });
 
@@ -76,15 +91,23 @@ const unsubscribeFromMasjid = asyncHandler(async (req, res) => {
     return res.status(400).json({ message: "Invalid masjidId" });
   }
 
-  await User.updateOne(
-    { _id: req.user._id },
-    { $pull: { subscribedMasjids: masjidId } },
-  );
+  const subscribedMasjids = (req.user.subscribedMasjids || []).map((id) => id.toString());
+  if (!subscribedMasjids.includes(masjidId)) {
+    return res.status(200).json({
+      message: "Already unsubscribed",
+      topic: `masjid_${masjidId}`,
+      masjidId,
+      subscribedMasjids: subscribedMasjids.slice(0, 1),
+    });
+  }
+
+  await User.updateOne({ _id: req.user._id }, { $set: { subscribedMasjids: [] } });
 
   return res.status(200).json({
     message: "Unsubscribed successfully",
     topic: `masjid_${masjidId}`,
     masjidId,
+    subscribedMasjids: [],
   });
 });
 

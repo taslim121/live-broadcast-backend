@@ -18,6 +18,22 @@ function toPublicMasjid(masjidDoc) {
   };
 }
 
+function toSubscribedMasjidIds(user) {
+  return (user?.subscribedMasjids || []).map((id) => id.toString());
+}
+
+async function normalizeSingleSubscription(user) {
+  const subscribed = toSubscribedMasjidIds(user);
+  if (subscribed.length <= 1) {
+    return subscribed;
+  }
+
+  const keep = subscribed[0];
+  user.subscribedMasjids = [keep];
+  await user.save();
+  return [keep];
+}
+
 async function getOwnedMasjid(user) {
   if (user.role !== "masjid") {
     return null;
@@ -84,6 +100,7 @@ const login = asyncHandler(async (req, res) => {
     return res.status(401).json({ message: "Invalid credentials" });
   }
 
+  const subscribedMasjids = await normalizeSingleSubscription(user);
   const ownedMasjid = await getOwnedMasjid(user);
   const token = signAuthToken(user._id.toString());
 
@@ -95,18 +112,20 @@ const login = asyncHandler(async (req, res) => {
       name: user.name,
       email: user.email,
       role: user.role,
-      subscribedMasjids: user.subscribedMasjids,
+      subscribedMasjids,
       ownedMasjid,
     },
   });
 });
 
 const me = asyncHandler(async (req, res) => {
+  const subscribedMasjids = await normalizeSingleSubscription(req.user);
   const ownedMasjid = await getOwnedMasjid(req.user);
 
   return res.status(200).json({
     user: {
       ...req.user.toObject(),
+      subscribedMasjids,
       ownedMasjid,
     },
   });

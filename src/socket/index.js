@@ -3,11 +3,136 @@ const { Server } = require("socket.io");
 const { env } = require("../config/env");
 const User = require("../models/User");
 const Masjid = require("../models/Masjid");
+const BroadcastLog = require("../models/BroadcastLog");
+const { sendTopicNotification } = require("../config/firebase");
 const hlsStreamService = require("../services/hls-stream.service");
 const { buildMasjidHlsUrl } = require("../utils/stream-url");
 
+const pendingStopTimers = new Map();
+let healthCheckTimer = null;
+let healthCheckRunning = false;
+const reconnectGraceMs = Math.max(5000, Number(env.socketReconnectGraceMs || 25000));
+const healthCheckIntervalMs = Math.max(
+  5000,
+  Number(env.socketHealthCheckIntervalMs || 12000),
+);
+
 async function resolveMasjidForUser(userId) {
   return Masjid.findOne({ createdBy: userId });
+}
+
+function cancelPendingStop(masjidId) {
+  const timer = pendingStopTimers.get(masjidId);
+  if (!timer) {
+    return;
+  }
+  clearTimeout(timer);
+  pendingStopTimers.delete(masjidId);
+}
+
+async function finalizeStaleBroadcast(masjidId, reason) {
+  try {
+    const masjid = await Masjid.findById(masjidId);
+    hlsStreamService.stopSession(masjidId, { immediate: true });
+
+    if (!masjid || !masjid.isLive) {
+      return;
+    }
+
+    masjid.isLive = false;
+    masjid.lastBroadcastStoppedAt = new Date();
+    await masjid.save();
+
+    await BroadcastLog.findOneAndUpdate(
+      { masjidId: masjid._id, status: "active" },
+      {
+        $set: {
+          status: "stopped",
+          stoppedAt: masjid.lastBroadcastStoppedAt,
+        },
+      },
+      { sort: { createdAt: -1 } },
+    );
+
+    const topic = `masjid_${masjidId}`;
+    const streamUrl = masjid.streamUrl || buildMasjidHlsUrl(masjidId);
+    const fcmResult = await sendTopicNotification({
+      topic,
+      android: {
+        priority: "normal",
+      },
+      data: {
+        title: "Azaan Ended",
+        body: `${masjid.name} live stream disconnected.`,
+        eventType: "AZAAN_STOPPED",
+        masjidId,
+        masjidName: masjid.name,
+        streamUrl,
+        streamProtocol: "LL-HLS",
+        reason,
+        sentAt: String(Date.now()),
+      },
+    });
+
+    if (!fcmResult?.sent) {
+      console.warn(
+        `[FCM] stale stop notification not sent for masjid ${masjidId}. reason=${fcmResult?.reason || "unknown"}`,
+      );
+    }
+
+    console.warn(`[Socket] stale stream recovered for masjid ${masjidId}. reason=${reason}`);
+  } catch (error) {
+    console.error(
+      `[Socket] stale stream recovery failed for masjid ${masjidId}: ${error.message}`,
+    );
+  }
+}
+
+function scheduleDisconnectRecovery(masjidId) {
+  cancelPendingStop(masjidId);
+  const timer = setTimeout(async () => {
+    pendingStopTimers.delete(masjidId);
+    if (hlsStreamService.isSessionHealthy(masjidId)) {
+      return;
+    }
+    await finalizeStaleBroadcast(masjidId, "disconnect_timeout");
+  }, reconnectGraceMs);
+  pendingStopTimers.set(masjidId, timer);
+}
+
+async function runStreamHealthCheck() {
+  if (healthCheckRunning) {
+    return;
+  }
+  healthCheckRunning = true;
+  try {
+    const activeSessionIds = hlsStreamService.getActiveSessionIds();
+    for (const masjidId of activeSessionIds) {
+      if (pendingStopTimers.has(masjidId)) {
+        continue;
+      }
+      if (hlsStreamService.isSessionHealthy(masjidId)) {
+        continue;
+      }
+      await finalizeStaleBroadcast(masjidId, "health_check_unhealthy");
+    }
+  } finally {
+    healthCheckRunning = false;
+  }
+}
+
+function ensureHealthCheckLoop() {
+  if (healthCheckTimer) {
+    return;
+  }
+  healthCheckTimer = setInterval(() => {
+    runStreamHealthCheck().catch((error) => {
+      console.error(`[Socket] health check error: ${error.message}`);
+    });
+  }, healthCheckIntervalMs);
+  if (typeof healthCheckTimer.unref === "function") {
+    healthCheckTimer.unref();
+  }
 }
 
 function emitAck(ack, payload) {
@@ -17,6 +142,7 @@ function emitAck(ack, payload) {
 }
 
 function initSocketServer(httpServer) {
+  ensureHealthCheckLoop();
   const io = new Server(httpServer, {
     cors: {
       origin: env.allowedOrigin,
@@ -64,16 +190,17 @@ function initSocketServer(httpServer) {
           return emitAck(ack, { ok: false, message: "No masjid profile found for this user" });
         }
 
-        hlsStreamService.startSession(masjid._id.toString());
         activeMasjidId = masjid._id.toString();
+        cancelPendingStop(activeMasjidId);
+        hlsStreamService.startSession(activeMasjidId);
         chunkCount = 0;
         lastChunkLogAt = Date.now();
         console.log(`[Socket] mic started for masjid ${activeMasjidId}`);
 
         return emitAck(ack, {
           ok: true,
-          masjidId: masjid._id.toString(),
-          streamUrl: buildMasjidHlsUrl(masjid._id.toString()),
+          masjidId: activeMasjidId,
+          streamUrl: buildMasjidHlsUrl(activeMasjidId),
         });
       } catch (error) {
         console.error("Socket start mic error:", error);
@@ -103,7 +230,8 @@ function initSocketServer(httpServer) {
     socket.on("masjid:mic:stop", (_, ack) => {
       try {
         if (activeMasjidId) {
-          hlsStreamService.stopSession(activeMasjidId);
+          cancelPendingStop(activeMasjidId);
+          hlsStreamService.stopSession(activeMasjidId, { immediate: true });
           console.log(`[Socket] mic stopped for masjid ${activeMasjidId}`);
           activeMasjidId = null;
         }
@@ -117,8 +245,10 @@ function initSocketServer(httpServer) {
     socket.on("disconnect", () => {
       console.log("[Socket] client disconnected");
       if (activeMasjidId) {
-        hlsStreamService.stopSession(activeMasjidId);
-        console.log(`[Socket] disconnected and mic stopped for masjid ${activeMasjidId}`);
+        scheduleDisconnectRecovery(activeMasjidId);
+        console.log(
+          `[Socket] disconnected for masjid ${activeMasjidId}. waiting ${reconnectGraceMs}ms for reconnect`,
+        );
         activeMasjidId = null;
       }
     });

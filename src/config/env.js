@@ -35,6 +35,8 @@ function getEnv() {
     ffmpegPath: process.env.FFMPEG_PATH || "ffmpeg",
     audioSampleRate: Number(process.env.AUDIO_SAMPLE_RATE || 16000),
     audioChannels: Number(process.env.AUDIO_CHANNELS || 1),
+    socketReconnectGraceMs: Number(process.env.SOCKET_RECONNECT_GRACE_MS || 25000),
+    socketHealthCheckIntervalMs: Number(process.env.SOCKET_HEALTH_CHECK_INTERVAL_MS || 12000),
   };
 }
 

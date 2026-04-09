@@ -200,10 +200,15 @@ function isSessionHealthy(masjidId) {
   return now - session.lastChunkAt <= CHUNK_STALE_MS;
 }
 
+function getActiveSessionIds() {
+  return Array.from(activeSessions.keys());
+}
+
 module.exports = {
   startSession,
   pushChunk,
   stopSession,
   isSessionActive,
   isSessionHealthy,
+  getActiveSessionIds,
 };
