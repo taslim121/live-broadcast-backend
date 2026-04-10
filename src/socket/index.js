@@ -39,12 +39,19 @@ async function finalizeStaleBroadcast(masjidId, reason) {
       return;
     }
 
+    const broadcastId = masjid.activeBroadcastId;
     masjid.isLive = false;
     masjid.lastBroadcastStoppedAt = new Date();
+    masjid.activeBroadcastId = null;
     await masjid.save();
 
+    const logQuery = { masjidId: masjid._id, status: "active" };
+    if (broadcastId) {
+      logQuery.broadcastId = broadcastId;
+    }
+
     await BroadcastLog.findOneAndUpdate(
-      { masjidId: masjid._id, status: "active" },
+      logQuery,
       {
         $set: {
           status: "stopped",
@@ -55,7 +62,8 @@ async function finalizeStaleBroadcast(masjidId, reason) {
     );
 
     const topic = `masjid_${masjidId}`;
-    const streamUrl = masjid.streamUrl || buildMasjidHlsUrl(masjidId);
+    const streamUrl =
+      masjid.streamUrl || buildMasjidHlsUrl(masjidId, broadcastId || "");
     const fcmResult = await sendTopicNotification({
       topic,
       android: {
@@ -69,6 +77,7 @@ async function finalizeStaleBroadcast(masjidId, reason) {
         masjidName: masjid.name,
         streamUrl,
         streamProtocol: "LL-HLS",
+        broadcastId: broadcastId ? String(broadcastId) : "",
         reason,
         sentAt: String(Date.now()),
       },
@@ -192,7 +201,7 @@ function initSocketServer(httpServer) {
 
         activeMasjidId = masjid._id.toString();
         cancelPendingStop(activeMasjidId);
-        hlsStreamService.startSession(activeMasjidId);
+        const session = hlsStreamService.startSession(activeMasjidId);
         chunkCount = 0;
         lastChunkLogAt = Date.now();
         console.log(`[Socket] mic started for masjid ${activeMasjidId}`);
@@ -200,7 +209,9 @@ function initSocketServer(httpServer) {
         return emitAck(ack, {
           ok: true,
           masjidId: activeMasjidId,
-          streamUrl: buildMasjidHlsUrl(activeMasjidId),
+          broadcastId: session.broadcastId,
+          streamUrl:
+            session.streamUrl || buildMasjidHlsUrl(activeMasjidId, session.broadcastId),
         });
       } catch (error) {
         console.error("Socket start mic error:", error);

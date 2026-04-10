@@ -17,6 +17,17 @@ const broadcastLogSchema = new mongoose.Schema(
       type: Date,
       required: true,
     },
+    broadcastId: {
+      type: String,
+      required: true,
+      index: true,
+      trim: true,
+    },
+    streamUrl: {
+      type: String,
+      required: true,
+      trim: true,
+    },
     stoppedAt: {
       type: Date,
       default: null,

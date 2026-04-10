@@ -32,6 +32,9 @@ function getEnv() {
     hlsFlags:
       process.env.HLS_FLAGS ||
       "delete_segments+independent_segments+append_list+program_date_time",
+    hlsSessionCleanupDelayMs: Number(
+      process.env.HLS_SESSION_CLEANUP_DELAY_MS || 120000,
+    ),
     ffmpegPath: process.env.FFMPEG_PATH || "ffmpeg",
     audioSampleRate: Number(process.env.AUDIO_SAMPLE_RATE || 16000),
     audioChannels: Number(process.env.AUDIO_CHANNELS || 1),

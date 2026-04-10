@@ -17,6 +17,11 @@ const masjidSchema = new mongoose.Schema(
       required: true,
       trim: true,
     },
+    activeBroadcastId: {
+      type: String,
+      default: null,
+      trim: true,
+    },
     createdBy: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "User",

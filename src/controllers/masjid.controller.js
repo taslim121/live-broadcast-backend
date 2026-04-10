@@ -6,9 +6,14 @@ const { buildMasjidHlsUrl } = require("../utils/stream-url");
 
 function toPublicMasjid(masjidDoc) {
   const masjid = masjidDoc.toObject ? masjidDoc.toObject() : masjidDoc;
+  const masjidId = masjid._id.toString();
+  const streamUrl =
+    masjid.isLive && masjid.activeBroadcastId
+      ? buildMasjidHlsUrl(masjidId, masjid.activeBroadcastId)
+      : buildMasjidHlsUrl(masjidId);
   return {
     ...masjid,
-    streamUrl: buildMasjidHlsUrl(masjid._id.toString()),
+    streamUrl,
   };
 }
 

@@ -2,18 +2,64 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 const { env } = require("../config/env");
+const { buildMasjidHlsUrl } = require("../utils/stream-url");
 
 const activeSessions = new Map();
+const cleanupTimers = new Map();
 const CHUNK_STALE_MS = 15000;
 const START_GRACE_MS = 20000;
+const SESSION_CLEANUP_DELAY_MS = Math.max(
+  0,
+  Number(env.hlsSessionCleanupDelayMs || 120000),
+);
 
-function getStreamDir(masjidId) {
+function getMasjidDir(masjidId) {
   return path.join(env.hlsOutputDir, "live", masjidId);
 }
 
 function clearAndPrepareDir(dirPath) {
   fs.rmSync(dirPath, { recursive: true, force: true });
   fs.mkdirSync(dirPath, { recursive: true });
+}
+
+function ensureDir(dirPath) {
+  fs.mkdirSync(dirPath, { recursive: true });
+}
+
+function scheduleSessionCleanup(streamDir, masjidId, broadcastId) {
+  if (!streamDir) {
+    return;
+  }
+
+  const existingTimer = cleanupTimers.get(streamDir);
+  if (existingTimer) {
+    clearTimeout(existingTimer);
+  }
+
+  const timer = setTimeout(() => {
+    cleanupTimers.delete(streamDir);
+    try {
+      fs.rmSync(streamDir, { recursive: true, force: true });
+      console.log(
+        `[HLS] cleaned stream folder for masjid ${masjidId} broadcast ${broadcastId}`,
+      );
+    } catch (error) {
+      console.warn(
+        `[HLS] cleanup failed for masjid ${masjidId} broadcast ${broadcastId}: ${error.message}`,
+      );
+    }
+  }, SESSION_CLEANUP_DELAY_MS);
+
+  cleanupTimers.set(streamDir, timer);
+  if (typeof timer.unref === "function") {
+    timer.unref();
+  }
+}
+
+function generateBroadcastId() {
+  const now = Date.now().toString(36);
+  const rand = Math.random().toString(36).slice(2, 8);
+  return `${now}${rand}`;
 }
 
 function resolveSegmentPattern() {
@@ -23,7 +69,7 @@ function resolveSegmentPattern() {
   return "seg_%06d.ts";
 }
 
-function startSession(masjidId) {
+function startSession(masjidId, options = {}) {
   const existing = activeSessions.get(masjidId);
   if (existing && isSessionHealthy(masjidId)) {
     return existing;
@@ -32,7 +78,10 @@ function startSession(masjidId) {
     stopSession(masjidId, { immediate: true });
   }
 
-  const streamDir = getStreamDir(masjidId);
+  const broadcastId = options.broadcastId || generateBroadcastId();
+  const masjidDir = getMasjidDir(masjidId);
+  ensureDir(masjidDir);
+  const streamDir = path.join(masjidDir, broadcastId);
   clearAndPrepareDir(streamDir);
 
   const outputPlaylist = "index.m3u8";
@@ -100,11 +149,15 @@ function startSession(masjidId) {
 
   ffmpegProcess.on("close", (code) => {
     activeSessions.delete(masjidId);
+    scheduleSessionCleanup(streamDir, masjidId, broadcastId);
     console.log(`[FFmpeg:${masjidId}] exited with code ${code}`);
   });
 
   const session = {
     masjidId,
+    broadcastId,
+    streamDir,
+    streamUrl: buildMasjidHlsUrl(masjidId, broadcastId),
     ffmpegProcess,
     startedAt: Date.now(),
     lastChunkAt: 0,
@@ -171,6 +224,10 @@ function stopSession(masjidId, options = {}) {
   } catch (error) {
     console.error(`[FFmpeg:${masjidId}] stop error:`, error.message);
   }
+
+  if (options.cleanup !== false) {
+    scheduleSessionCleanup(session.streamDir, masjidId, session.broadcastId);
+  }
 }
 
 function isSessionActive(masjidId) {
@@ -204,6 +261,22 @@ function getActiveSessionIds() {
   return Array.from(activeSessions.keys());
 }
 
+function getSessionInfo(masjidId) {
+  const session = activeSessions.get(masjidId);
+  if (!session) {
+    return null;
+  }
+  return {
+    masjidId: session.masjidId,
+    broadcastId: session.broadcastId,
+    streamDir: session.streamDir,
+    streamUrl: session.streamUrl,
+    startedAt: session.startedAt,
+    chunkCount: session.chunkCount,
+    healthy: isSessionHealthy(masjidId),
+  };
+}
+
 module.exports = {
   startSession,
   pushChunk,
@@ -211,4 +284,5 @@ module.exports = {
   isSessionActive,
   isSessionHealthy,
   getActiveSessionIds,
+  getSessionInfo,
 };
