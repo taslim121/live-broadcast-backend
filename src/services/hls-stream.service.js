@@ -69,6 +69,14 @@ function resolveSegmentPattern() {
   return "seg_%06d.ts";
 }
 
+function withOptionalAudioFilters(args) {
+  const filterChain = (env.audioFilterChain || "").trim();
+  if (!filterChain) {
+    return args;
+  }
+  return [...args, "-af", filterChain];
+}
+
 function startSession(masjidId, options = {}) {
   const existing = activeSessions.get(masjidId);
   if (existing && isSessionHealthy(masjidId)) {
@@ -86,7 +94,7 @@ function startSession(masjidId, options = {}) {
 
   const outputPlaylist = "index.m3u8";
   const segmentPattern = resolveSegmentPattern();
-  const ffmpegArgs = [
+  const baseFfmpegArgs = [
     "-hide_banner",
     "-loglevel",
     "error",
@@ -105,7 +113,7 @@ function startSession(masjidId, options = {}) {
     "-c:a",
     "aac",
     "-b:a",
-    "64k",
+    String(env.audioBitrate),
     "-profile:a",
     "aac_low",
     "-f",
@@ -126,6 +134,7 @@ function startSession(masjidId, options = {}) {
     "1",
     outputPlaylist,
   ];
+  const ffmpegArgs = withOptionalAudioFilters(baseFfmpegArgs);
 
   if (env.hlsSegmentType === "fmp4") {
     ffmpegArgs.splice(ffmpegArgs.length - 1, 0, "-hls_fmp4_init_filename", "init.mp4");

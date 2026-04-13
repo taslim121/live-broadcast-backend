@@ -36,8 +36,12 @@ function getEnv() {
       process.env.HLS_SESSION_CLEANUP_DELAY_MS || 120000,
     ),
     ffmpegPath: process.env.FFMPEG_PATH || "ffmpeg",
+    audioBitrate: process.env.AUDIO_BITRATE || "64k",
     audioSampleRate: Number(process.env.AUDIO_SAMPLE_RATE || 16000),
     audioChannels: Number(process.env.AUDIO_CHANNELS || 1),
+    audioFilterChain:
+      process.env.AUDIO_FILTER_CHAIN ||
+      "highpass=f=90,lowpass=f=3800,agate=threshold=0.015:ratio=2:attack=20:release=250",
     socketReconnectGraceMs: Number(process.env.SOCKET_RECONNECT_GRACE_MS || 25000),
     socketHealthCheckIntervalMs: Number(process.env.SOCKET_HEALTH_CHECK_INTERVAL_MS || 12000),
   };
