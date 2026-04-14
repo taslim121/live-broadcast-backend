@@ -41,7 +41,7 @@ function getEnv() {
     audioChannels: Number(process.env.AUDIO_CHANNELS || 1),
     audioFilterChain:
       process.env.AUDIO_FILTER_CHAIN ||
-      "highpass=f=90,lowpass=f=3800,agate=threshold=0.015:ratio=2:attack=20:release=250",
+      "highpass=f=90,lowpass=f=3800",
     socketReconnectGraceMs: Number(process.env.SOCKET_RECONNECT_GRACE_MS || 25000),
     socketHealthCheckIntervalMs: Number(process.env.SOCKET_HEALTH_CHECK_INTERVAL_MS || 12000),
   };

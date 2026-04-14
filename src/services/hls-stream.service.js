@@ -72,9 +72,15 @@ function resolveSegmentPattern() {
 function withOptionalAudioFilters(args) {
   const filterChain = (env.audioFilterChain || "").trim();
   if (!filterChain) {
-    return args;
+    return [...args];
   }
-  return [...args, "-af", filterChain];
+  const updatedArgs = [...args];
+  const outputTarget = updatedArgs.pop();
+  updatedArgs.push("-af", filterChain);
+  if (outputTarget) {
+    updatedArgs.push(outputTarget);
+  }
+  return updatedArgs;
 }
 
 function startSession(masjidId, options = {}) {
