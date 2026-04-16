@@ -44,6 +44,8 @@ function getEnv() {
       "highpass=f=90,lowpass=f=3800",
     socketReconnectGraceMs: Number(process.env.SOCKET_RECONNECT_GRACE_MS || 25000),
     socketHealthCheckIntervalMs: Number(process.env.SOCKET_HEALTH_CHECK_INTERVAL_MS || 12000),
+    defaultMasjidTimezone: process.env.DEFAULT_MASJID_TIMEZONE || "Asia/Kolkata",
+    azaanOpenWindowMinutes: Number(process.env.AZAAN_OPEN_WINDOW_MINUTES || 10),
   };
 }
 

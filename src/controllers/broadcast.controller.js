@@ -1,10 +1,68 @@
 const mongoose = require("mongoose");
+const { env } = require("../config/env");
 const Masjid = require("../models/Masjid");
 const BroadcastLog = require("../models/BroadcastLog");
 const asyncHandler = require("../utils/async-handler");
 const { sendTopicNotification } = require("../config/firebase");
-const { buildMasjidHlsUrl } = require("../utils/stream-url");
+const { buildMasjidStreamUrl } = require("../utils/stream-url");
+const { getAzaanWindowState } = require("../utils/salah-timing");
 const hlsStreamService = require("../services/hls-stream.service");
+
+const CHANNEL_META = {
+  azaan: {
+    channel: "azaan",
+    streamField: "streamUrl",
+    liveField: "isLive",
+    activeBroadcastField: "activeBroadcastId",
+    startedAtField: "lastBroadcastStartedAt",
+    stoppedAtField: "lastBroadcastStoppedAt",
+    startEventType: "AZAAN_STARTED",
+    stopEventType: "AZAAN_STOPPED",
+    startTitle: "Azaan Started",
+    stopTitle: "Azaan Ended",
+    startBody: (masjidName) => `${masjidName} has started live Azaan. Tap to listen.`,
+    stopBody: (masjidName) => `${masjidName} live stream has ended.`,
+    enforceWindow: true,
+  },
+  juma: {
+    channel: "juma",
+    streamField: "jumaStreamUrl",
+    liveField: "isJumaLive",
+    activeBroadcastField: "activeJumaBroadcastId",
+    startedAtField: "lastJumaStartedAt",
+    stoppedAtField: "lastJumaStoppedAt",
+    startEventType: "JUMA_STARTED",
+    stopEventType: "JUMA_STOPPED",
+    startTitle: "Juma Live Started",
+    stopTitle: "Juma Live Ended",
+    startBody: (masjidName) => `${masjidName} has started live bayan/juma stream. Tap to listen.`,
+    stopBody: (masjidName) => `${masjidName} juma live stream has ended.`,
+    enforceWindow: false,
+  },
+};
+
+function resolveChannelMeta(channel = "azaan") {
+  return channel === "juma" ? CHANNEL_META.juma : CHANNEL_META.azaan;
+}
+
+function getTopic(masjidId) {
+  return `masjid_${masjidId}`;
+}
+
+function getMasjidChannelState(masjid, meta) {
+  return {
+    isLive: Boolean(masjid[meta.liveField]),
+    broadcastId: masjid[meta.activeBroadcastField] || null,
+    streamUrl: masjid[meta.streamField] || "",
+  };
+}
+
+function setMasjidLiveState(masjid, meta, { isLive, streamUrl, broadcastId, at }) {
+  masjid[meta.liveField] = isLive;
+  masjid[meta.streamField] = streamUrl;
+  masjid[meta.activeBroadcastField] = isLive ? broadcastId : null;
+  masjid[isLive ? meta.startedAtField : meta.stoppedAtField] = at;
+}
 
 async function ensureMasjidOwnership({ masjidId, userId }) {
   const masjid = masjidId
@@ -22,11 +80,231 @@ async function ensureMasjidOwnership({ masjidId, userId }) {
   return { masjid };
 }
 
-async function startBroadcastCore({ req, res, masjidId }) {
+async function sendStartNotification({ meta, masjid, streamUrl, broadcastId, alreadyActive = false }) {
+  const masjidIdString = masjid._id.toString();
+  const topic = getTopic(masjidIdString);
+  const body = alreadyActive
+    ? `${masjid.name} is already live. Tap to listen.`
+    : meta.startBody(masjid.name);
+  return sendTopicNotification({
+    topic,
+    android: {
+      priority: "high",
+    },
+    data: {
+      title: meta.startTitle,
+      body,
+      eventType: meta.startEventType,
+      channel: meta.channel,
+      masjidId: masjidIdString,
+      masjidName: masjid.name,
+      streamUrl,
+      streamProtocol: "LL-HLS",
+      broadcastId: broadcastId ? String(broadcastId) : "",
+      sentAt: String(Date.now()),
+    },
+  });
+}
+
+async function sendStopNotification({ meta, masjid, streamUrl, broadcastId, reason = "" }) {
+  const masjidIdString = masjid._id.toString();
+  const topic = getTopic(masjidIdString);
+  return sendTopicNotification({
+    topic,
+    android: {
+      priority: "normal",
+    },
+    data: {
+      title: meta.stopTitle,
+      body: meta.stopBody(masjid.name),
+      eventType: meta.stopEventType,
+      channel: meta.channel,
+      masjidId: masjidIdString,
+      masjidName: masjid.name,
+      streamUrl,
+      streamProtocol: "LL-HLS",
+      broadcastId: broadcastId ? String(broadcastId) : "",
+      reason,
+      sentAt: String(Date.now()),
+    },
+  });
+}
+
+function getWindowRejectionMessage(windowState) {
+  if (!windowState?.nearestSalah) {
+    return "Azaan timings are not configured. Please set salah timings first.";
+  }
+  const salahName = windowState.nearestSalah.salah.toUpperCase();
+  const salahTime = windowState.nearestSalah.time;
+  return `Azaan mic can be opened only ${env.azaanOpenWindowMinutes} min before/after salah time. Nearest: ${salahName} at ${salahTime}.`;
+}
+
+async function startBroadcastCore({ req, res, masjidId, channel = "azaan" }) {
   if (masjidId && !mongoose.Types.ObjectId.isValid(masjidId)) {
     return res.status(400).json({ message: "Invalid masjidId" });
   }
 
+  const meta = resolveChannelMeta(channel);
+  const { masjid, error } = await ensureMasjidOwnership({
+    masjidId,
+    userId: req.user._id,
+  });
+
+  if (error) {
+    return res.status(error.code).json({ message: error.message });
+  }
+
+  if (meta.enforceWindow) {
+    const windowState = getAzaanWindowState({
+      timings: masjid.salahTimings || {},
+      timezone: masjid.timezone || env.defaultMasjidTimezone,
+      windowMinutes: env.azaanOpenWindowMinutes,
+    });
+    if (!windowState.allowed) {
+      return res.status(403).json({
+        message: getWindowRejectionMessage(windowState),
+        timezone: masjid.timezone || env.defaultMasjidTimezone,
+        nearestSalah: windowState.nearestSalah,
+      });
+    }
+  }
+
+  const masjidIdString = masjid._id.toString();
+  console.log(
+    `[Broadcast] start request received. channel=${meta.channel} userId=${req.user._id.toString()} masjidId=${masjidIdString}`,
+  );
+
+  const currentState = getMasjidChannelState(masjid, meta);
+  const hasActiveSession = hlsStreamService.isSessionActive(masjidIdString, { channel: meta.channel });
+  const hasHealthySession = hlsStreamService.isSessionHealthy(masjidIdString, { channel: meta.channel });
+
+  if (currentState.isLive) {
+    if (!hasHealthySession) {
+      setMasjidLiveState(masjid, meta, {
+        isLive: false,
+        streamUrl: currentState.streamUrl || buildMasjidStreamUrl(masjidIdString, "", meta.channel),
+        broadcastId: null,
+        at: new Date(),
+      });
+      await masjid.save();
+
+      if (hasActiveSession) {
+        hlsStreamService.stopSession(masjidIdString, { immediate: true, channel: meta.channel });
+      }
+
+      const staleLogQuery = {
+        masjidId: masjid._id,
+        status: "active",
+        channel: meta.channel,
+      };
+      if (currentState.broadcastId) {
+        staleLogQuery.broadcastId = currentState.broadcastId;
+      }
+      await BroadcastLog.findOneAndUpdate(
+        staleLogQuery,
+        {
+          $set: {
+            status: "stopped",
+            stoppedAt: masjid[meta.stoppedAtField],
+          },
+        },
+        { sort: { createdAt: -1 } },
+      );
+    } else {
+      const sessionInfo = hlsStreamService.getSessionInfo(masjidIdString, { channel: meta.channel });
+      const streamUrl =
+        sessionInfo?.streamUrl ||
+        currentState.streamUrl ||
+        buildMasjidStreamUrl(masjidIdString, currentState.broadcastId || "", meta.channel);
+      const broadcastId = sessionInfo?.broadcastId || currentState.broadcastId || null;
+
+      if (sessionInfo?.broadcastId && currentState.broadcastId !== sessionInfo.broadcastId) {
+        masjid[meta.activeBroadcastField] = sessionInfo.broadcastId;
+        masjid[meta.streamField] = streamUrl;
+        await masjid.save();
+      }
+
+      const fcmResult = await sendStartNotification({
+        meta,
+        masjid,
+        streamUrl,
+        broadcastId,
+        alreadyActive: true,
+      });
+
+      return res.status(200).json({
+        message: `${meta.channel} broadcast already active for this masjid`,
+        channel: meta.channel,
+        masjidId: masjid._id,
+        topic: getTopic(masjidIdString),
+        streamUrl,
+        broadcastId,
+        isLive: true,
+        alreadyActive: true,
+        fcm: fcmResult,
+      });
+    }
+  }
+
+  if (!currentState.isLive && hasActiveSession && !hasHealthySession) {
+    hlsStreamService.stopSession(masjidIdString, { immediate: true, channel: meta.channel });
+  }
+
+  const session = hlsStreamService.startSession(masjidIdString, { channel: meta.channel });
+  const streamUrl =
+    session.streamUrl || buildMasjidStreamUrl(masjidIdString, session.broadcastId, meta.channel);
+
+  setMasjidLiveState(masjid, meta, {
+    isLive: true,
+    streamUrl,
+    broadcastId: session.broadcastId,
+    at: new Date(),
+  });
+  await masjid.save();
+
+  const log = await BroadcastLog.create({
+    masjidId: masjid._id,
+    startedBy: req.user._id,
+    startedAt: masjid[meta.startedAtField],
+    broadcastId: session.broadcastId,
+    streamUrl,
+    channel: meta.channel,
+    status: "active",
+  });
+
+  const fcmResult = await sendStartNotification({
+    meta,
+    masjid,
+    streamUrl,
+    broadcastId: session.broadcastId,
+    alreadyActive: false,
+  });
+
+  if (!fcmResult?.sent) {
+    console.warn(
+      `[FCM] start notification not sent for masjid ${masjidIdString} channel=${meta.channel}. reason=${fcmResult?.reason || "unknown"}`,
+    );
+  }
+
+  return res.status(200).json({
+    message: `${meta.channel} broadcast started`,
+    channel: meta.channel,
+    masjidId: masjid._id,
+    topic: getTopic(masjidIdString),
+    streamUrl,
+    broadcastId: session.broadcastId,
+    isLive: true,
+    broadcastLogId: log._id,
+    fcm: fcmResult,
+  });
+}
+
+async function stopBroadcastCore({ req, res, masjidId, channel = "azaan" }) {
+  if (masjidId && !mongoose.Types.ObjectId.isValid(masjidId)) {
+    return res.status(400).json({ message: "Invalid masjidId" });
+  }
+
+  const meta = resolveChannelMeta(channel);
   const { masjid, error } = await ensureMasjidOwnership({
     masjidId,
     userId: req.user._id,
@@ -38,182 +316,48 @@ async function startBroadcastCore({ req, res, masjidId }) {
 
   const masjidIdString = masjid._id.toString();
   console.log(
-    `[Broadcast] start request received. userId=${req.user._id.toString()} masjidId=${masjidIdString}`,
-  );
-  const hasActiveSession = hlsStreamService.isSessionActive(masjidIdString);
-  const hasHealthySession = hlsStreamService.isSessionHealthy(masjidIdString);
-
-  if (masjid.isLive) {
-    if (!hasHealthySession) {
-      // Self-heal stale DB state when FFmpeg/session already ended unexpectedly.
-      masjid.isLive = false;
-      masjid.lastBroadcastStoppedAt = new Date();
-      masjid.activeBroadcastId = null;
-      await masjid.save();
-      if (hasActiveSession) {
-        hlsStreamService.stopSession(masjidIdString, { immediate: true });
-      }
-
-      await BroadcastLog.findOneAndUpdate(
-        { masjidId: masjid._id, status: "active" },
-        {
-          $set: {
-            status: "stopped",
-            stoppedAt: masjid.lastBroadcastStoppedAt,
-          },
-        },
-        { sort: { createdAt: -1 } },
-      );
-    } else {
-      const sessionInfo = hlsStreamService.getSessionInfo(masjidIdString);
-      const streamUrl =
-        sessionInfo?.streamUrl ||
-        masjid.streamUrl ||
-        buildMasjidHlsUrl(masjidIdString, masjid.activeBroadcastId);
-      const broadcastId = sessionInfo?.broadcastId || masjid.activeBroadcastId || null;
-      if (sessionInfo?.broadcastId && masjid.activeBroadcastId !== sessionInfo.broadcastId) {
-        masjid.activeBroadcastId = sessionInfo.broadcastId;
-        masjid.streamUrl = streamUrl;
-        await masjid.save();
-      }
-      const topic = `masjid_${masjidIdString}`;
-      const fcmResult = await sendTopicNotification({
-        topic,
-        android: {
-          priority: "high",
-        },
-        data: {
-          title: "Azaan Started",
-          body: `${masjid.name} is already live. Tap to listen.`,
-          eventType: "AZAAN_STARTED",
-          masjidId: masjidIdString,
-          masjidName: masjid.name,
-          streamUrl,
-          streamProtocol: "LL-HLS",
-          broadcastId: broadcastId ? String(broadcastId) : "",
-          sentAt: String(Date.now()),
-        },
-      });
-      return res.status(200).json({
-        message: "Broadcast already active for this masjid",
-        masjidId: masjid._id,
-        topic,
-        streamUrl,
-        broadcastId,
-        isLive: true,
-        alreadyActive: true,
-        fcm: fcmResult,
-      });
-    }
-  }
-
-  if (!masjid.isLive && hasActiveSession && !hasHealthySession) {
-    hlsStreamService.stopSession(masjidIdString, { immediate: true });
-  }
-
-  const session = hlsStreamService.startSession(masjidIdString);
-  const streamUrl =
-    session.streamUrl || buildMasjidHlsUrl(masjidIdString, session.broadcastId);
-  masjid.streamUrl = streamUrl;
-  masjid.activeBroadcastId = session.broadcastId;
-  masjid.isLive = true;
-  masjid.lastBroadcastStartedAt = new Date();
-  await masjid.save();
-
-  const log = await BroadcastLog.create({
-    masjidId: masjid._id,
-    startedBy: req.user._id,
-    startedAt: masjid.lastBroadcastStartedAt,
-    broadcastId: session.broadcastId,
-    streamUrl,
-    status: "active",
-  });
-
-  const topic = `masjid_${masjidIdString}`;
-  const fcmResult = await sendTopicNotification({
-    topic,
-    android: {
-      priority: "high",
-    },
-    data: {
-      title: "Azaan Started",
-      body: `${masjid.name} has started live Azaan. Tap to listen.`,
-      eventType: "AZAAN_STARTED",
-      masjidId: masjidIdString,
-      masjidName: masjid.name,
-      streamUrl,
-      streamProtocol: "LL-HLS",
-      broadcastId: session.broadcastId,
-      sentAt: String(Date.now()),
-    },
-  });
-
-  if (!fcmResult?.sent) {
-    console.warn(
-      `[FCM] start notification not sent for masjid ${masjidIdString}. reason=${fcmResult?.reason || "unknown"}`,
-    );
-  }
-
-  return res.status(200).json({
-    message: "Broadcast started",
-    masjidId: masjid._id,
-    topic,
-    streamUrl,
-    broadcastId: session.broadcastId,
-    isLive: masjid.isLive,
-    broadcastLogId: log._id,
-    fcm: fcmResult,
-  });
-}
-
-async function stopBroadcastCore({ req, res, masjidId }) {
-  if (masjidId && !mongoose.Types.ObjectId.isValid(masjidId)) {
-    return res.status(400).json({ message: "Invalid masjidId" });
-  }
-
-  const { masjid, error } = await ensureMasjidOwnership({
-    masjidId,
-    userId: req.user._id,
-  });
-
-  if (error) {
-    return res.status(error.code).json({ message: error.message });
-  }
-
-  console.log(
-    `[Broadcast] stop request received. userId=${req.user._id.toString()} masjidId=${masjid._id.toString()}`,
+    `[Broadcast] stop request received. channel=${meta.channel} userId=${req.user._id.toString()} masjidId=${masjidIdString}`,
   );
 
-  if (!masjid.isLive) {
-    hlsStreamService.stopSession(masjid._id.toString(), { immediate: true });
+  const currentState = getMasjidChannelState(masjid, meta);
+  if (!currentState.isLive) {
+    hlsStreamService.stopSession(masjidIdString, { immediate: true, channel: meta.channel });
     const fallbackStreamUrl =
-      masjid.streamUrl ||
-      buildMasjidHlsUrl(masjid._id.toString(), masjid.activeBroadcastId);
+      currentState.streamUrl ||
+      buildMasjidStreamUrl(masjidIdString, currentState.broadcastId || "", meta.channel);
     return res.status(200).json({
-      message: "Broadcast already stopped for this masjid",
+      message: `${meta.channel} broadcast already stopped for this masjid`,
+      channel: meta.channel,
       masjidId: masjid._id,
-      topic: `masjid_${masjid._id.toString()}`,
+      topic: getTopic(masjidIdString),
       streamUrl: fallbackStreamUrl,
-      broadcastId: masjid.activeBroadcastId || null,
+      broadcastId: currentState.broadcastId,
       isLive: false,
       alreadyStopped: true,
     });
   }
 
-  const sessionInfo = hlsStreamService.getSessionInfo(masjid._id.toString());
+  const sessionInfo = hlsStreamService.getSessionInfo(masjidIdString, { channel: meta.channel });
   const streamUrl =
     sessionInfo?.streamUrl ||
-    masjid.streamUrl ||
-    buildMasjidHlsUrl(masjid._id.toString(), masjid.activeBroadcastId);
-  const broadcastId = sessionInfo?.broadcastId || masjid.activeBroadcastId || null;
+    currentState.streamUrl ||
+    buildMasjidStreamUrl(masjidIdString, currentState.broadcastId || "", meta.channel);
+  const broadcastId = sessionInfo?.broadcastId || currentState.broadcastId || null;
 
-  hlsStreamService.stopSession(masjid._id.toString(), { immediate: true });
-  masjid.isLive = false;
-  masjid.lastBroadcastStoppedAt = new Date();
-  masjid.activeBroadcastId = null;
+  hlsStreamService.stopSession(masjidIdString, { immediate: true, channel: meta.channel });
+  setMasjidLiveState(masjid, meta, {
+    isLive: false,
+    streamUrl,
+    broadcastId: null,
+    at: new Date(),
+  });
   await masjid.save();
 
-  const logQuery = { masjidId: masjid._id, status: "active" };
+  const logQuery = {
+    masjidId: masjid._id,
+    status: "active",
+    channel: meta.channel,
+  };
   if (broadcastId) {
     logQuery.broadcastId = broadcastId;
   }
@@ -223,64 +367,61 @@ async function stopBroadcastCore({ req, res, masjidId }) {
     {
       $set: {
         status: "stopped",
-        stoppedAt: masjid.lastBroadcastStoppedAt,
+        stoppedAt: masjid[meta.stoppedAtField],
       },
     },
     { sort: { createdAt: -1 } },
   );
 
-  const topic = `masjid_${masjid._id.toString()}`;
-  const fcmResult = await sendTopicNotification({
-    topic,
-    android: {
-      priority: "normal",
-    },
-    data: {
-      title: "Azaan Ended",
-      body: `${masjid.name} live stream has ended.`,
-      eventType: "AZAAN_STOPPED",
-      masjidId: masjid._id.toString(),
-      masjidName: masjid.name,
-      streamUrl,
-      streamProtocol: "LL-HLS",
-      broadcastId: broadcastId ? String(broadcastId) : "",
-      sentAt: String(Date.now()),
-    },
+  const fcmResult = await sendStopNotification({
+    meta,
+    masjid,
+    streamUrl,
+    broadcastId,
   });
 
   if (!fcmResult?.sent) {
     console.warn(
-      `[FCM] stop notification not sent for masjid ${masjid._id.toString()}. reason=${fcmResult?.reason || "unknown"}`,
+      `[FCM] stop notification not sent for masjid ${masjidIdString} channel=${meta.channel}. reason=${fcmResult?.reason || "unknown"}`,
     );
   }
 
   return res.status(200).json({
-    message: "Broadcast stopped",
+    message: `${meta.channel} broadcast stopped`,
+    channel: meta.channel,
     masjidId: masjid._id,
-    topic,
+    topic: getTopic(masjidIdString),
     streamUrl,
     broadcastId,
-    isLive: masjid.isLive,
+    isLive: false,
     fcm: fcmResult,
   });
 }
 
 const startBroadcast = asyncHandler(async (req, res) => {
   const { masjidId } = req.params;
-  return startBroadcastCore({ req, res, masjidId });
+  return startBroadcastCore({ req, res, masjidId, channel: "azaan" });
 });
 
 const stopBroadcast = asyncHandler(async (req, res) => {
   const { masjidId } = req.params;
-  return stopBroadcastCore({ req, res, masjidId });
+  return stopBroadcastCore({ req, res, masjidId, channel: "azaan" });
 });
 
 const startMyBroadcast = asyncHandler(async (req, res) => {
-  return startBroadcastCore({ req, res, masjidId: null });
+  return startBroadcastCore({ req, res, masjidId: null, channel: "azaan" });
 });
 
 const stopMyBroadcast = asyncHandler(async (req, res) => {
-  return stopBroadcastCore({ req, res, masjidId: null });
+  return stopBroadcastCore({ req, res, masjidId: null, channel: "azaan" });
+});
+
+const startMyJumaBroadcast = asyncHandler(async (req, res) => {
+  return startBroadcastCore({ req, res, masjidId: null, channel: "juma" });
+});
+
+const stopMyJumaBroadcast = asyncHandler(async (req, res) => {
+  return stopBroadcastCore({ req, res, masjidId: null, channel: "juma" });
 });
 
 module.exports = {
@@ -288,4 +429,6 @@ module.exports = {
   stopBroadcast,
   startMyBroadcast,
   stopMyBroadcast,
+  startMyJumaBroadcast,
+  stopMyJumaBroadcast,
 };

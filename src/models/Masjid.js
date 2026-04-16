@@ -22,6 +22,16 @@ const masjidSchema = new mongoose.Schema(
       default: null,
       trim: true,
     },
+    jumaStreamUrl: {
+      type: String,
+      default: "",
+      trim: true,
+    },
+    activeJumaBroadcastId: {
+      type: String,
+      default: null,
+      trim: true,
+    },
     createdBy: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "User",
@@ -32,11 +42,35 @@ const masjidSchema = new mongoose.Schema(
       type: Boolean,
       default: false,
     },
+    isJumaLive: {
+      type: Boolean,
+      default: false,
+    },
+    timezone: {
+      type: String,
+      default: "Asia/Kolkata",
+      trim: true,
+    },
+    salahTimings: {
+      fajr: { type: String, default: "" },
+      zuhr: { type: String, default: "" },
+      asr: { type: String, default: "" },
+      maghrib: { type: String, default: "" },
+      isha: { type: String, default: "" },
+    },
     lastBroadcastStartedAt: {
       type: Date,
       default: null,
     },
     lastBroadcastStoppedAt: {
+      type: Date,
+      default: null,
+    },
+    lastJumaStartedAt: {
+      type: Date,
+      default: null,
+    },
+    lastJumaStoppedAt: {
       type: Date,
       default: null,
     },

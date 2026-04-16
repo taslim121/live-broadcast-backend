@@ -4,7 +4,9 @@ const User = require("../models/User");
 const Masjid = require("../models/Masjid");
 const asyncHandler = require("../utils/async-handler");
 const { signAuthToken } = require("../utils/jwt");
-const { buildMasjidHlsUrl } = require("../utils/stream-url");
+const { env } = require("../config/env");
+const { buildMasjidHlsUrl, buildMasjidJumaHlsUrl } = require("../utils/stream-url");
+const { normalizeSalahTimings } = require("../utils/salah-timing");
 
 function toPublicMasjid(masjidDoc) {
   if (!masjidDoc) {
@@ -17,9 +19,16 @@ function toPublicMasjid(masjidDoc) {
     masjid.isLive && masjid.activeBroadcastId
       ? buildMasjidHlsUrl(masjidId, masjid.activeBroadcastId)
       : buildMasjidHlsUrl(masjidId);
+  const jumaStreamUrl =
+    masjid.isJumaLive && masjid.activeJumaBroadcastId
+      ? buildMasjidJumaHlsUrl(masjidId, masjid.activeJumaBroadcastId)
+      : buildMasjidJumaHlsUrl(masjidId);
   return {
     ...masjid,
     streamUrl,
+    jumaStreamUrl,
+    timezone: masjid.timezone || env.defaultMasjidTimezone,
+    salahTimings: normalizeSalahTimings(masjid.salahTimings || {}),
   };
 }
 
@@ -72,6 +81,9 @@ const register = asyncHandler(async (req, res) => {
       name: masjidName,
       location: masjidLocation,
       streamUrl: buildMasjidHlsUrl(masjidId.toString()),
+      jumaStreamUrl: buildMasjidJumaHlsUrl(masjidId.toString()),
+      timezone: env.defaultMasjidTimezone,
+      salahTimings: normalizeSalahTimings({}),
       createdBy: user._id,
     });
     ownedMasjid = toPublicMasjid(createdMasjid);

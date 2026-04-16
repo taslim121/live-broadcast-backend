@@ -28,6 +28,12 @@ const broadcastLogSchema = new mongoose.Schema(
       required: true,
       trim: true,
     },
+    channel: {
+      type: String,
+      enum: ["azaan", "juma"],
+      default: "azaan",
+      index: true,
+    },
     stoppedAt: {
       type: Date,
       default: null,

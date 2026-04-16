@@ -2,7 +2,9 @@ const mongoose = require("mongoose");
 const Masjid = require("../models/Masjid");
 const User = require("../models/User");
 const asyncHandler = require("../utils/async-handler");
-const { buildMasjidHlsUrl } = require("../utils/stream-url");
+const { env } = require("../config/env");
+const { buildMasjidHlsUrl, buildMasjidJumaHlsUrl } = require("../utils/stream-url");
+const { normalizeSalahTimings } = require("../utils/salah-timing");
 
 function toPublicMasjid(masjidDoc) {
   const masjid = masjidDoc.toObject ? masjidDoc.toObject() : masjidDoc;
@@ -11,9 +13,16 @@ function toPublicMasjid(masjidDoc) {
     masjid.isLive && masjid.activeBroadcastId
       ? buildMasjidHlsUrl(masjidId, masjid.activeBroadcastId)
       : buildMasjidHlsUrl(masjidId);
+  const jumaStreamUrl =
+    masjid.isJumaLive && masjid.activeJumaBroadcastId
+      ? buildMasjidJumaHlsUrl(masjidId, masjid.activeJumaBroadcastId)
+      : buildMasjidJumaHlsUrl(masjidId);
   return {
     ...masjid,
     streamUrl,
+    jumaStreamUrl,
+    timezone: masjid.timezone || env.defaultMasjidTimezone,
+    salahTimings: normalizeSalahTimings(masjid.salahTimings || {}),
   };
 }
 
@@ -41,6 +50,9 @@ const createMasjid = asyncHandler(async (req, res) => {
     name,
     location,
     streamUrl: buildMasjidHlsUrl(masjidId.toString()),
+    jumaStreamUrl: buildMasjidJumaHlsUrl(masjidId.toString()),
+    timezone: env.defaultMasjidTimezone,
+    salahTimings: normalizeSalahTimings({}),
     createdBy: req.user._id,
   });
 
@@ -116,10 +128,30 @@ const unsubscribeFromMasjid = asyncHandler(async (req, res) => {
   });
 });
 
+const updateMySalahTimings = asyncHandler(async (req, res) => {
+  const masjid = await Masjid.findOne({ createdBy: req.user._id });
+  if (!masjid) {
+    return res.status(404).json({ message: "Masjid not found" });
+  }
+
+  const nextTimings = normalizeSalahTimings(req.body?.timings || {});
+  const timezone = (req.body?.timezone || "").trim() || masjid.timezone || env.defaultMasjidTimezone;
+
+  masjid.salahTimings = nextTimings;
+  masjid.timezone = timezone;
+  await masjid.save();
+
+  return res.status(200).json({
+    message: "Salah timings updated",
+    masjid: toPublicMasjid(masjid),
+  });
+});
+
 module.exports = {
   listMasjids,
   getMyMasjid,
   createMasjid,
+  updateMySalahTimings,
   subscribeToMasjid,
   unsubscribeFromMasjid,
 };

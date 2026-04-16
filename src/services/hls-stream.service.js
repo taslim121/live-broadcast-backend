@@ -2,7 +2,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 const { env } = require("../config/env");
-const { buildMasjidHlsUrl } = require("../utils/stream-url");
+const { buildMasjidStreamUrl } = require("../utils/stream-url");
 
 const activeSessions = new Map();
 const cleanupTimers = new Map();
@@ -15,6 +15,22 @@ const SESSION_CLEANUP_DELAY_MS = Math.max(
 
 function getMasjidDir(masjidId) {
   return path.join(env.hlsOutputDir, "live", masjidId);
+}
+
+function normalizeChannel(channel = "azaan") {
+  return channel === "juma" ? "juma" : "azaan";
+}
+
+function getChannelDirName(channel = "azaan") {
+  return normalizeChannel(channel) === "juma" ? "live-juma" : "live";
+}
+
+function getSessionKey(masjidId, channel = "azaan") {
+  return `${normalizeChannel(channel)}:${masjidId}`;
+}
+
+function getMasjidChannelDir(masjidId, channel = "azaan") {
+  return path.join(env.hlsOutputDir, getChannelDirName(channel), masjidId);
 }
 
 function clearAndPrepareDir(dirPath) {
@@ -84,16 +100,18 @@ function withOptionalAudioFilters(args) {
 }
 
 function startSession(masjidId, options = {}) {
-  const existing = activeSessions.get(masjidId);
-  if (existing && isSessionHealthy(masjidId)) {
+  const channel = normalizeChannel(options.channel);
+  const sessionKey = getSessionKey(masjidId, channel);
+  const existing = activeSessions.get(sessionKey);
+  if (existing && isSessionHealthy(masjidId, { channel })) {
     return existing;
   }
   if (existing) {
-    stopSession(masjidId, { immediate: true });
+    stopSession(masjidId, { immediate: true, channel });
   }
 
   const broadcastId = options.broadcastId || generateBroadcastId();
-  const masjidDir = getMasjidDir(masjidId);
+  const masjidDir = getMasjidChannelDir(masjidId, channel);
   ensureDir(masjidDir);
   const streamDir = path.join(masjidDir, broadcastId);
   clearAndPrepareDir(streamDir);
@@ -163,28 +181,32 @@ function startSession(masjidId, options = {}) {
   });
 
   ffmpegProcess.on("close", (code) => {
-    activeSessions.delete(masjidId);
+    activeSessions.delete(sessionKey);
     scheduleSessionCleanup(streamDir, masjidId, broadcastId);
-    console.log(`[FFmpeg:${masjidId}] exited with code ${code}`);
+    console.log(`[FFmpeg:${channel}:${masjidId}] exited with code ${code}`);
   });
 
   const session = {
+    sessionKey,
     masjidId,
+    channel,
     broadcastId,
     streamDir,
-    streamUrl: buildMasjidHlsUrl(masjidId, broadcastId),
+    streamUrl: buildMasjidStreamUrl(masjidId, broadcastId, channel),
     ffmpegProcess,
     startedAt: Date.now(),
     lastChunkAt: 0,
     chunkCount: 0,
   };
 
-  activeSessions.set(masjidId, session);
+  activeSessions.set(sessionKey, session);
   return session;
 }
 
-function pushChunk(masjidId, audioChunk) {
-  const session = activeSessions.get(masjidId);
+function pushChunk(masjidId, audioChunk, options = {}) {
+  const channel = normalizeChannel(options.channel);
+  const sessionKey = getSessionKey(masjidId, channel);
+  const session = activeSessions.get(sessionKey);
   if (!session) {
     throw new Error("Mic session is not started");
   }
@@ -220,13 +242,15 @@ function pushChunk(masjidId, audioChunk) {
 }
 
 function stopSession(masjidId, options = {}) {
-  const session = activeSessions.get(masjidId);
+  const channel = normalizeChannel(options.channel);
+  const sessionKey = getSessionKey(masjidId, channel);
+  const session = activeSessions.get(sessionKey);
   if (!session) {
     return;
   }
 
   if (options.immediate) {
-    activeSessions.delete(masjidId);
+    activeSessions.delete(sessionKey);
   }
 
   try {
@@ -245,18 +269,20 @@ function stopSession(masjidId, options = {}) {
   }
 }
 
-function isSessionActive(masjidId) {
-  return activeSessions.has(masjidId);
+function isSessionActive(masjidId, options = {}) {
+  return activeSessions.has(getSessionKey(masjidId, options.channel));
 }
 
-function isSessionHealthy(masjidId) {
-  const session = activeSessions.get(masjidId);
+function isSessionHealthy(masjidId, options = {}) {
+  const channel = normalizeChannel(options.channel);
+  const sessionKey = getSessionKey(masjidId, channel);
+  const session = activeSessions.get(sessionKey);
   if (!session) {
     return false;
   }
 
   if (session.ffmpegProcess.killed || session.ffmpegProcess.exitCode !== null) {
-    activeSessions.delete(masjidId);
+    activeSessions.delete(sessionKey);
     return false;
   }
 
@@ -273,16 +299,29 @@ function isSessionHealthy(masjidId) {
 }
 
 function getActiveSessionIds() {
-  return Array.from(activeSessions.keys());
+  return Array.from(activeSessions.values())
+    .filter((session) => session.channel === "azaan")
+    .map((session) => session.masjidId);
 }
 
-function getSessionInfo(masjidId) {
-  const session = activeSessions.get(masjidId);
+function getActiveSessions() {
+  return Array.from(activeSessions.values()).map((session) => ({
+    sessionKey: session.sessionKey,
+    masjidId: session.masjidId,
+    channel: session.channel,
+  }));
+}
+
+function getSessionInfo(masjidId, options = {}) {
+  const channel = normalizeChannel(options.channel);
+  const session = activeSessions.get(getSessionKey(masjidId, channel));
   if (!session) {
     return null;
   }
   return {
+    sessionKey: session.sessionKey,
     masjidId: session.masjidId,
+    channel: session.channel,
     broadcastId: session.broadcastId,
     streamDir: session.streamDir,
     streamUrl: session.streamUrl,
@@ -293,11 +332,14 @@ function getSessionInfo(masjidId) {
 }
 
 module.exports = {
+  normalizeChannel,
+  getSessionKey,
   startSession,
   pushChunk,
   stopSession,
   isSessionActive,
   isSessionHealthy,
   getActiveSessionIds,
+  getActiveSessions,
   getSessionInfo,
 };
